@@ -6,6 +6,7 @@ import * as pathlib from "path";
 interface NodeTypeRef {
     type: string;
     named: boolean;
+    root?: boolean;
     isError?: boolean;
 }
 interface NodeTypeEntry extends NodeTypeRef {
@@ -84,7 +85,7 @@ function mangleNameToIdentifier(str: string) {
 
 function toCapitalCase(str: string) {
     return str.replace(/^[a-z]/, t => t.toUpperCase())
-              .replace(/_[a-zA-Z]/g, t => t.substring(1).toUpperCase())
+              .replace(/_[a-zA-Z]/g, t => t.substring(1).toUpperCase());
 }
 
 function getTypePrefixFromString(str: string) {
@@ -113,23 +114,33 @@ function getTypeExprFromRef(ref: NodeTypeRef, index: IndexedData) {
 
 interface IndexedData {
     typeNames: Map<string, string>;
+    rootType: string | null;
 }
 
 function buildIndex(json: NodeTypeEntry[]): IndexedData {
     let typeNames = new Map<string, string>();
+    let rootType: string | null = null;
     for (let entry of json) {
         if (entry.named) {
             let name = getSyntaxKindFromString(entry.type);
             typeNames.set(entry.type, name);
+
+            if (entry.root) {
+                const type = getTypeNameFromString(entry.type);
+                if (rootType != null) {
+                    throw new Error(`Root ${type} conflicts with ${rootType}!`);
+                }
+                rootType = type;
+            }
         }
     }
-    return { typeNames };
+    return { typeNames, rootType };
 }
 
 function generatePreamble(json: NodeTypeEntry[], printer: Printer) {
     printer.println(`
 interface NamedNodeBase extends SyntaxNodeBase {
-    isNamed: true;
+  isNamed: true;
 }
 
 /** An unnamed node with the given type string. */
@@ -184,15 +195,15 @@ type TreeCursorRecord = { [K in TypeString]: TreeCursorOfType<K, NodeOfType<K>> 
 export type TypedTreeCursor = TreeCursorRecord[keyof TreeCursorRecord];
 
 export interface ErrorNode extends NamedNodeBase {
-    type: SyntaxType.ERROR;
-    hasError: true;
+  type: SyntaxType.ERROR;
+  hasError: true;
 }
 `);
 }
 
 function generateTypeEnum(json: NodeTypeEntry[], { typeNames }: IndexedData, printer: Printer) {
-    printer.
-        println('export const enum SyntaxType {')
+    printer
+        .println('export const enum SyntaxType {')
         .indent()
         .println('ERROR = "ERROR",')
         .forEach(json, entry => {
@@ -255,10 +266,29 @@ function generateInterfaceFromEntry(entry: NodeTypeEntry, index: IndexedData, pr
             }
             let opt = (children.required || children.multiple) ? '' : '?';
             printer.println(`${fieldName}${opt}: ${type};`);
-        })
+        });
+
+    if (entry.children) {
+        if (!entry.children.multiple && entry.children.required) {
+            printer.println(`children: [${kind}Child];`);
+        } else {
+            printer.println(`children: ${kind}Child[];`);
+        }
+        printer.println(`namedChildren: (${kind}Child & NamedNodeBase)[];`)
+        printer.println();
+        printer.println(`child(index: number): ${kind}Child | null;`);
+        printer.println(`namedChild(index: number): (${kind}Child & NamedNodeBase) | null;`);
+    }
+
+    printer
         .deindent()
         .println('}')
         .println();
+
+    if (entry.children) {
+        generateUnion(`${kind}Child`, entry.children.types, index, printer);
+        printer.println();
+    }
 }
 
 function generateUnionFromEntry(entry: NodeTypeEntry, index: IndexedData, printer: Printer) {
@@ -271,18 +301,27 @@ function generateRootUnion(json: NodeTypeEntry[], index: IndexedData, printer: P
 }
 
 function generateUnion(name: string, members: NodeTypeRef[], index: IndexedData, printer: Printer) {
-    printer
-        .println(`export type ${name} =`)
-        .indent()
-        .forEach(members, ref => {
-            printer.println('| ' + getTypeExprFromRef(ref, index))
-        })
-        .println(';')
-        .deindent()
-        .println();
+    switch (members.length) {
+        case 0:
+            printer.println(`export type ${name} = never;`);
+            break;
+        case 1:
+            printer.println(`export type ${name} = ${getTypeExprFromRef(members[0], index)};`);
+            break;
+        default:
+            printer
+                .println(`export type ${name} =`)
+                .indent()
+                .forEach(members, ref => {
+                    printer.println('| ' + getTypeExprFromRef(ref, index))
+                })
+                .println(';')
+                .deindent()
+                .println();
+    }
 }
 
-function generateModifiedTreeSitterDts(json: NodeTypeEntry[], dtsText: string, printer: Printer) {
+function generateModifiedTreeSitterDts(json: NodeTypeEntry[], dtsText: string, printer: Printer, index: IndexedData) {
     let text = dtsText
         .replace(/declare module ['"]tree-sitter['"] {(.*)}/s, (str, p1) => p1.replace(/^  /gm, ''))
         .replace('export = Parser', '')
@@ -295,7 +334,12 @@ function generateModifiedTreeSitterDts(json: NodeTypeEntry[], dtsText: string, p
         .replace(/descendantsOfType\(types: [^,]*, (.*)\): Array<SyntaxNode>;/,
             'descendantsOfType<T extends TypeString>(types: T | readonly T[], $1): NodeOfType<T>[];')
         .replace(/\n\n\n+/g, '\n\n')
-        .replace(/\n+$/, '')
+        .replace(/\n+$/, '');
+
+    if (index.rootType) {
+        text = text.replace(/(?<=readonly rootNode: ).+?;/, index.rootType + ';');
+    }
+
     printer.println(text);
 }
 
@@ -338,7 +382,7 @@ function main() {
         console.error(usageText);
         process.exit(1);
     }
-    let locations = getLookupLocations(args[0]); 
+    let locations = getLookupLocations(args[0]);
     let filename = locations.find(fileExists);
     let treeSitterDtsText = getTreeSitterDts();
     if (filename == null) {
@@ -349,7 +393,7 @@ function main() {
     let json = JSON.parse(fs.readFileSync(filename, 'utf8')) as NodeTypeEntry[];
     let index = buildIndex(json);
     let printer = new Printer();
-    generateModifiedTreeSitterDts(json, treeSitterDtsText, printer);
+    generateModifiedTreeSitterDts(json, treeSitterDtsText, printer, index);
     generatePreamble(json, printer);
     generateTypeEnum(json, index, printer);
     generateRootUnion(json, index, printer);
